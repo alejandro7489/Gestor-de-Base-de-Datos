@@ -1,6 +1,6 @@
 # Contratos técnicos compartidos — Storage + Buffer Pool
 
-> **IMPORTANTE — LECTURA OBLIGATORIA PARA TODO EL EQUIPO Y SUS ASISTENTES DE IA.** Este documento contiene las decisiones de integración acordadas para la demostración del lunes **23 de noviembre de 2026**. No cambiar firmas públicas o el formato de páginas sin aprobación de los tres integrantes.
+Este documento recoge el contrato de integración de la entrega final. El plan del 23 de noviembre de 2026 conserva el reparto de la primera exposición.
 
 Relacionado: [Plan y responsabilidades](PLAN_DE_TRABAJO_IA.md) · [Arquitectura existente](arquitectura.md)
 
@@ -10,7 +10,7 @@ Relacionado: [Plan y responsabilidades](PLAN_DE_TRABAJO_IA.md) · [Arquitectura 
 - CSV de entrada: `spotify_reduced.csv`; para pruebas, `spotify_sample_1000.csv` si está disponible localmente. Ningún CSV ni binario pesado debe subirse a Git.
 - Página de **4096 bytes por defecto**, configurable antes de importar; todas las páginas de un mismo archivo tienen igual tamaño.
 - Cantidad de frames del Buffer Pool configurable e independiente del tamaño del disco.
-- Para la primera entrega, consultas de **solo lectura**. **LRU, CLOCK, MRU, AVL, Heap, SQL y CRUD completo quedan fuera del alcance**.
+- Consultas de **solo lectura**. El Buffer Pool usa LRU y las modificaciones persistentes de registros quedan para otra fase.
 - Los métodos existentes con `logic_error("Pendiente")` no representan funcionalidades implementadas.
 
 ## 2. Contrato del CSV
@@ -21,7 +21,7 @@ Estas son las 16 columnas, en el **orden exacto**:
 name,track_artists,album_name,album_release_date,duration_ms,genres,explicit,track_id,track_track_number,album_total_tracks,streams,artist_followers,artist_popularity,track_album_album,popularity,tempo
 ```
 
-`LectorCSV::leerSiguiente()` devuelve una `std::optional<Cancion>`: una canción por llamada y `std::nullopt` exclusivamente al llegar a EOF. No cargar todo el CSV en memoria. Validar encabezado, campos con comas, comillas escapadas, saltos de línea entrecomillados, UTF-8, campos opcionales vacíos, rangos de enteros y valores como `123.0` solo si representan enteros exactos. Si la entrada es inválida, comunicar el número de registro, sin descartarla silenciosamente. El nombre C++ de `explicit` es `es_explicita`.
+`LectorCSV::leerSiguiente()` devuelve una canción por llamada y `std::nullopt` al llegar a EOF. Valida el encabezado, el UTF-8 de los campos y los registros con comas, comillas escapadas y saltos de línea entrecomillados. Los enteros se leen en base diez con validación exacta del rango y admiten una fracción formada por ceros, como `123.0`. Los opcionales quedan ausentes si la celda está vacía. Los errores señalan el número de registro, contando el encabezado como 1. El nombre C++ de `explicit` es `es_explicita`.
 
 ## 3. Contrato del archivo binario
 
@@ -35,7 +35,7 @@ name,track_artists,album_name,album_release_date,duration_ms,genres,explicit,tra
 
 Offset de una página `id`: `8 + id * tamanoPagina`.
 
-Validar tamaño configurado, páginas completas y alineación `(tamanoArchivo - 8) % tamanoPagina == 0`. `abrir()` abre un archivo existente sin crearlo ni truncarlo; el método nuevo `crear()` crea un archivo **solo si no existe**. `escribirPagina()` puede sobrescribir una página válida o agregar la siguiente página contigua; no dejar huecos.
+El tamaño configurado debe admitir la cabecera de página y caber en `uint32_t` y `streamsize`. `abrir()` comprueba la firma, el tamaño configurado, las páginas completas y la alineación `(tamanoArchivo - 8) % tamanoPagina == 0`. `crear()` reserva una ruta nueva de forma exclusiva. `escribirPagina()` permite sobrescribir una página válida o agregar la siguiente página contigua.
 
 ### Estructura de una página
 
@@ -65,7 +65,7 @@ Los tipos de cada campo deben seguir `include/Cancion.h`: `duration_ms`, `stream
 
 ## 4. Interfaces compartidas
 
-Las firmas existentes se mantienen salvo acuerdos expresos. Nuevas funciones señaladas con `// nueva`:
+Estas son las firmas de la ruta de importación y consulta:
 
 ```cpp
 // Fernando: CSV, página y almacenamiento
@@ -82,6 +82,7 @@ void Almacenamiento::escribirPagina(const Pagina& pagina);
 const Pagina& BufferPool::obtenerPagina(IdPagina id, Almacenamiento& almacenamiento);
 void BufferPool::liberarPagina(IdPagina id);              // nueva
 EstadisticasBuffer BufferPool::estadisticas() const;
+std::vector<size_t> BufferPool::ordenLRU() const;
 
 // Esteban: Hash y gestor
 void TablaHash::insertar(const std::string& clave, std::size_t posicion);
@@ -89,22 +90,25 @@ std::optional<std::size_t> TablaHash::buscar(const std::string& clave) const;
 bool TablaHash::eliminar(const std::string& clave);
 void GestorMusical::importarCSV();
 std::optional<Cancion> GestorMusical::buscarPorId(const std::string& trackId);
+std::vector<size_t> GestorMusical::ordenLRUBuffer() const;
 ```
 
 ### Buffer Pool: semántica obligatoria
 
 - `Frame` contiene su `Pagina`, el campo `ocupado`, `pinCount = 0` y `dirtyBit = false`. El `frameId` puede representarse mediante el índice en el array, sin duplicarlo.
-- **Hit:** la página ya está en un frame; incrementar hit y pin; **no leer disco**.
-- **Miss exitoso:** página ausente; leer exactamente esa página del binario, cargar en un frame elegible, incrementar miss y pin.
-- Reemplazo temporal **NO LRU**: usar primero un frame vacío; después el **primer frame limpio y no fijado** (`pinCount == 0 && dirtyBit == false`), recorriendo por índice.
-- Si todos los frames están fijados o no hay víctima elegible, fallar de manera controlada sin alterar datos; solicitudes fallidas no se cuentan como hits/misses exitosos.
+- Cada página ocupada tiene una asociación de su ID decimal con el índice de frame en `tablaPaginas_`. Cada frame ocupado aparece una vez en la lista.
+- **HIT** incrementa el contador y el pin y mueve el frame a MRU. Las lecturas de página permanecen iguales.
+- **MISS exitoso** lee la página, instala su asociación e incrementa el contador de MISS y lecturas. La página empieza limpia con un pin y su frame queda en MRU.
+- Se usa un frame libre antes de buscar una víctima. Si todos están ocupados, el buffer recorre desde LRU hacia MRU y elige el primero con `pinCount == 0 && dirtyBit == false`. Retira del Hash la asociación de la página expulsada e incrementa el contador de reemplazos.
+- Una solicitud fallida conserva frames, pines, orden, índice y contadores.
 - Cada solicitud exitosa debe tener **exactamente una liberación** mediante `liberarPagina()`. No permitir liberar sin pin. La referencia devuelta solo es válida mientras la página está fijada.
-- En esta primera fase no se modifica información en el buffer; sus páginas cargadas comienzan limpias y permanecen así. Las escrituras/dirty flush se implementarán después.
-- La búsqueda de páginas residentes puede ser **lineal temporalmente** para desacoplar el módulo de Leonardo del Hash de Esteban.
+- Las páginas de esta entrega permanecen limpias. El selector de víctimas sigue comprobando `dirtyBit`.
+- Liberar un pin conserva el orden de recencia. Reiniciar el buffer vacía sus asociaciones, su lista y sus contadores.
 
 ### Hash y consultas
 
 - `TablaHash`: implementación propia con buckets y resolución de colisiones por encadenamiento; claves completas, inserciones repetidas **actualizan**. Capacidad constructor = cantidad de buckets, no número máximo de entradas.
+- La función procesa cada byte sin signo con `h = h × 31 + byte`, descarta el desbordamiento de 64 bits y al final aplica el módulo del tamaño de la tabla. El índice de canciones conserva 101 buckets y el de residentes usa tantos buckets como frames. Las copias mantienen el orden de inserción por cabeza de cada cadena.
 - Índice principal `track_id → pageId`, no una copia de las canciones. Los registros dentro de una página se identifican comparando `track_id` al decodificarlos.
 - IDs repetidos durante la importación: **conservar la primera aparición**.
 - Al reabrir el archivo binario, reconstruir el Hash recorriendo páginas de disco directamente, sin llenar de antemano el Buffer Pool: la primera consulta debe poder producir un miss.
@@ -117,7 +121,7 @@ std::optional<Cancion> GestorMusical::buscarPorId(const std::string& trackId);
 | CSV entrecomillado, vacíos, `123.0`, error en registro | Campos válidos se conservan; errores se señalan con contexto |
 | Registro cabe exactamente / se pasa a página nueva / excede tamaño máximo | Sin truncamientos ni registros partidos |
 | Importar, cerrar, reabrir y leer páginas | Datos idénticos; error en binario truncado o tamaño incompatible |
-| Buffer 2 frames; solicitar `0,0,1,2,0`, liberando cada acceso | **1 hit, 4 misses**, 4 lecturas físicas |
+| Buffer con 2 frames y secuencia `0,1,0,2`, liberando cada acceso | 1 HIT, 3 MISS, 3 lecturas y 1 reemplazo. Se expulsa la página 1. |
 | Buffer 2 frames fijados; solicitar una tercera página | Falla sin reemplazar ninguna hasta que se libere una |
 | Hash forzado a un bucket | Inserción, colisiones, actualización, búsqueda y eliminación correctas |
 | ID conocido dos veces e ID desconocido | Primero miss, luego hit; ID inexistente no cambia contadores |

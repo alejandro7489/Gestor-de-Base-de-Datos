@@ -1,57 +1,57 @@
 #include "LectorCSV.h"
 
+#include <charconv>
 #include <cmath>
-#include <limits>
-#include <sstream>
 #include <stdexcept>
-#include <type_traits>
 #include <vector>
 
 using namespace std;
 
 namespace {
 bool leerRegistroCSV(istream& entrada, vector<string>& campos) {
+    enum class Estado { Inicio, Texto, EntreComillas, ComillasCerradas };
     campos.clear();
     string campo;
-    bool entreComillas = false;
-    bool inicioCampo = true;
+    Estado estado = Estado::Inicio;
     bool leyoAlgo = false;
     char caracter;
 
     while (entrada.get(caracter)) {
         leyoAlgo = true;
-        if (entreComillas) {
+        if (estado == Estado::EntreComillas) {
             // Dentro de comillas, una coma o salto de línea pertenece al texto.
             if (caracter == '"') {
                 if (entrada.peek() == '"') {
                     entrada.get();
                     campo += '"';
                 } else {
-                    entreComillas = false;
+                    estado = Estado::ComillasCerradas;
                 }
             } else {
                 campo += caracter;
             }
-        } else if (inicioCampo && caracter == '"') {
-            entreComillas = true;
-            inicioCampo = false;
         } else if (caracter == ',') {
             campos.push_back(campo);
             campo.clear();
-            inicioCampo = true;
+            estado = Estado::Inicio;
         } else if (caracter == '\n' || caracter == '\r') {
             if (caracter == '\r' && entrada.peek() == '\n') {
                 entrada.get();
             }
             campos.push_back(campo);
             return true;
+        } else if (estado == Estado::Inicio && caracter == '"') {
+            estado = Estado::EntreComillas;
+        } else if (estado == Estado::ComillasCerradas || caracter == '"') {
+            throw runtime_error("Comillas mal ubicadas en el campo.");
         } else {
             campo += caracter;
-            inicioCampo = false;
+            estado = Estado::Texto;
         }
     }
 
-    if (entreComillas) {
+    if (entrada.bad() || !entrada.eof()) throw runtime_error("Falló la lectura del CSV.");
+    if (estado == Estado::EntreComillas) {
         throw runtime_error("Campo entrecomillado sin cierre.");
     }
     if (!leyoAlgo) {
@@ -71,27 +71,51 @@ string limpiarBOM(string texto) {
     return texto;
 }
 
+bool esUTF8(string_view texto) {
+    for (size_t i = 0; i < texto.size();) {
+        const auto inicial = static_cast<unsigned char>(texto[i++]);
+        if (inicial < 0x80) continue;
+        if (inicial < 0xC2 || inicial > 0xF4) return false;
+
+        const size_t restantes = inicial < 0xE0 ? 1 : (inicial < 0xF0 ? 2 : 3);
+        if (restantes > texto.size() - i) return false;
+        const auto segundo = static_cast<unsigned char>(texto[i]);
+        // Excluir codificaciones redundantes, sustitutos UTF-16 y valores sobre U+10FFFF.
+        if ((inicial == 0xE0 && segundo < 0xA0) || (inicial == 0xED && segundo >= 0xA0) ||
+            (inicial == 0xF0 && segundo < 0x90) || (inicial == 0xF4 && segundo >= 0x90)) {
+            return false;
+        }
+        for (size_t j = 0; j < restantes; ++j) {
+            if ((static_cast<unsigned char>(texto[i++]) & 0xC0) != 0x80) return false;
+        }
+    }
+    return true;
+}
+
 template <typename T>
 optional<T> convertirEntero(const string& texto, const string& columna) {
     if (texto.empty()) {
         return nullopt;
     }
-    size_t fin = 0;
-    long double valor = 0;
-    try {
-        valor = stold(texto, &fin);
-    } catch (const exception&) {
-        throw runtime_error("valor entero inválido en columna " + columna + ": " + texto);
-    }
-    // Rechazamos decimales y números fuera del rango del tipo destino.
-    if (fin != texto.size() || !isfinite(static_cast<double>(valor))
-        || floor(valor) != valor
-        || valor < static_cast<long double>(numeric_limits<T>::lowest())
-        || valor > static_cast<long double>(numeric_limits<T>::max())) {
+    string_view entero(texto);
+    const size_t inicio = entero.find_first_not_of(" \t\r\n\v\f");
+    entero.remove_prefix(inicio == string_view::npos ? entero.size() : inicio);
+    const bool tieneMas = !entero.empty() && entero.front() == '+';
+    if (tieneMas) entero.remove_prefix(1);
+
+    // Un CSV puede escribir un entero como 123.0. Validar el sufijo sin redondear.
+    const size_t punto = entero.find('.');
+    const string_view parteEntera = entero.substr(0, punto);
+    const string_view fraccion = punto == string_view::npos ? string_view{} : entero.substr(punto + 1);
+    T valor{};
+    const auto resultado = from_chars(parteEntera.data(), parteEntera.data() + parteEntera.size(), valor);
+    if ((tieneMas && !parteEntera.empty() && parteEntera.front() == '-') ||
+        resultado.ec != errc{} || resultado.ptr != parteEntera.data() + parteEntera.size() ||
+        (punto != string_view::npos && (fraccion.empty() || fraccion.find_first_not_of('0') != string_view::npos))) {
         throw runtime_error("valor entero fuera de formato o rango en columna "
                             + columna + ": " + texto);
     }
-    return static_cast<T>(valor);
+    return valor;
 }
 
 optional<bool> convertirBool(const string& texto) {
@@ -141,10 +165,10 @@ optional<Cancion> LectorCSV::leerSiguiente() {
     try {
         vector<string> campos;
         if (!encabezadoLeido_) {
+            numeroRegistro_ = 1;
             if (!leerRegistroCSV(archivo_, campos)) {
                 throw runtime_error("El archivo CSV está vacío; falta el encabezado.");
             }
-            numeroRegistro_ = 1;
             if (!campos.empty()) campos[0] = limpiarBOM(campos[0]);
             if (campos.size() != COLUMNAS_ESPERADAS.size()) {
                 throw runtime_error("El encabezado no contiene exactamente 16 columnas.");
@@ -158,11 +182,16 @@ optional<Cancion> LectorCSV::leerSiguiente() {
             encabezadoLeido_ = true;
         }
 
-        if (!leerRegistroCSV(archivo_, campos)) return nullopt;
         ++numeroRegistro_;
+        if (!leerRegistroCSV(archivo_, campos)) return nullopt;
         if (campos.size() != COLUMNAS_ESPERADAS.size()) {
             throw runtime_error("se esperaban 16 columnas y se encontraron "
                                 + to_string(campos.size()));
+        }
+        for (size_t i = 0; i < campos.size(); ++i) {
+            if (!esUTF8(campos[i])) {
+                throw runtime_error("UTF-8 inválido en columna " + string(COLUMNAS_ESPERADAS[i]));
+            }
         }
         Cancion cancion;
         // Los índices corresponden al orden de columnas declarado en el contrato.

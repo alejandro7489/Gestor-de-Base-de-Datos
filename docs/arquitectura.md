@@ -1,71 +1,49 @@
 # Arquitectura de Spotify Database Manager
 
-Esta guía describe cómo **funcionará** el sistema. En la versión 0.1 existen los modelos, los constructores y las interfaces; los algoritmos de importación, consulta y reemplazo siguen pendientes.
-
-## Del CSV al almacenamiento permanente
-
-El CSV es la fuente de datos. El futuro `LectorCSV` leerá una canción por llamada y validará los 16 campos originales, sin reunir el archivo entero en memoria. Por ahora únicamente permite abrir y cerrar el archivo en modo lectura.
-
-Durante una futura importación, `GestorMusical` coordinará la conversión de cada registro a bytes. Estos bytes se agruparán en páginas y `Almacenamiento` las escribirá en un archivo binario. Antes de programarlo hay que definir la serialización de textos de longitud variable, los límites de página y el tratamiento de registros que no quepan. No se debe escribir directamente la memoria de `Cancion`: contiene `std::string` y `std::optional`, cuya representación en RAM no es un formato persistente.
-
-El archivo permanecerá en disco al cerrar el programa. Esta entrega no lo crea: `Almacenamiento::abrir()` solo intenta abrir un archivo ya existente, sin truncarlo. La creación de páginas ocurrirá durante la importación, no durante la compilación ni el arranque.
-
-## Página y frame
-
-- Una **página** es un bloque lógico con identificador y bytes. Su tamaño predeterminado es de 4096 bytes y se puede configurar. La cantidad de canciones por página dependerá de la serialización.
-- Un **frame** es un espacio del buffer en RAM que puede contener una página. Tiene su propia posición en el arreglo de frames y un indicador `ocupado`. El ID de la página se guarda en `frame.pagina.id`; no se duplica en otro atributo.
-
-El frame número 2 podría contener la página número 140. Esos identificadores representan cosas diferentes. En un frame libre, el ID inicial de su página no identifica un contenido válido; debe consultarse `ocupado`.
-
-## Buffer Pool y memoria RAM
-
-`BufferPool` reserva un `std::vector<Frame>` con capacidad configurable: inicialmente 16 frames. Cada frame reserva un bloque de bytes del tamaño configurado. Los 16 bloques de 4096 bytes suman 65 536 bytes de datos, además de los metadatos y del costo de los contenedores. Esta capacidad limita las páginas residentes, no el tamaño del archivo en disco.
-
-En el diseño futuro, si una página ya está en el buffer habrá un **hit**. Si debe recuperarse del disco habrá un **miss**. Los contadores existen, pero permanecen en cero porque `obtenerPagina` todavía no hace accesos. El almacenamiento y el buffer reciben el mismo tamaño de página al construir `GestorMusical`.
-
-RAM es memoria temporal: al finalizar el programa se pierden los frames. El archivo binario será la copia permanente. La política para guardar cambios en páginas y evitar pérdidas al reemplazarlas debe definirse antes de implementar modificaciones de registros.
-
-## Dos usos de la tabla hash
-
-Se prepararon dos instancias independientes de `TablaHash`:
-
-| Instancia | Clave prevista | Posición asociada |
-| --- | --- | --- |
-| Índice de canciones en `GestorMusical` | `track_id` | ID de la página que contiene la canción |
-| Tabla de páginas en `BufferPool` | ID de página convertido a texto | Índice del frame que contiene esa página |
-
-La interfaz sencilla asocia `std::string` con `std::size_t`. No contiene aún entradas ni un algoritmo de dispersión. La función hash, las colisiones y las reglas para claves repetidas se diseñarán después. Inicialmente el índice de canciones ubicará la página; habrá que localizar el registro dentro de ella. Un desplazamiento directo podría añadirse cuando se diseñe el formato binario.
-
-## Reemplazo LRU previsto
-
-La futura lista doblemente enlazada guardará índices de frames, con enlaces al anterior y al siguiente. Un extremo representará el uso más reciente y el otro el menos reciente.
-
-Al utilizar una página, su frame se registrará o moverá al extremo más reciente. Si el buffer está lleno y debe entrar otra página, se seleccionará el frame del extremo menos reciente para reemplazarlo. Antes de reutilizarlo habrá que preservar los cambios que corresponda y actualizar la tabla de páginas. Los nodos, enlaces y movimientos están pendientes; no se usa `std::list` como sustituto.
-
-## Flujo futuro de una consulta por ID
+`main()` inicia `InterfazConsola::ejecutar()`. La consola contiene un `optional<GestorMusical>`. El gestor coordina el lector, el almacenamiento, el índice de canciones y el Buffer Pool. Las relaciones del diagrama de clases se conservan en el código.
 
 ```mermaid
-flowchart TD
-    A[Consulta por track_id] --> B[GestorMusical]
-    B --> C[Indice hash de canciones]
-    C --> D[ID de pagina]
-    D --> E[Buffer Pool: tabla de paginas]
-    E -->|Hit| F[Pagina en un frame]
-    E -->|Miss| G[Almacenamiento: leer pagina del disco]
-    G --> H[Elegir frame libre o victima LRU]
-    H --> F
-    F --> I[Localizar y deserializar la cancion]
-    I --> J[Devolver el registro]
+classDiagram
+    InterfazConsola "1" *-- "0..1" GestorMusical
+    GestorMusical *-- LectorCSV
+    GestorMusical *-- Almacenamiento
+    GestorMusical *-- TablaHash : índice de canciones
+    GestorMusical *-- BufferPool
+    BufferPool *-- TablaHash : índice de residentes
+    BufferPool *-- ListaLRU
+    BufferPool *-- EstadisticasBuffer
+    BufferPool "1" *-- "1..*" Frame
+    Frame *-- Pagina
+    BufferPool ..> Almacenamiento : leerPagina en MISS
+    Almacenamiento ..> Pagina
+    Pagina ..> Cancion : codifica y deserializa
 ```
 
-1. El gestor buscará `track_id` en el índice. Si no existe, devolverá ausencia de resultado.
-2. Con el ID de página, solicitará esa página al buffer.
-3. El buffer consultará su tabla para saber si la página ya reside en RAM.
-4. Si falta, la pedirá al almacenamiento y utilizará un frame libre o aplicará LRU.
-5. Actualizará sus metadatos y estadísticas; el gestor localizará y deserializará la canción.
+## Estructuras de datos
 
-Estas flechas describen el flujo previsto; en 0.1 las consultas lanzan `std::logic_error` con un mensaje de operación pendiente. No hay consultas exitosas simuladas.
+| TAD o representación | Interfaz y operaciones | Implementación, memoria y complejidad | Función |
+| --- | --- | --- | --- |
+| Diccionario | `TablaHash::insertar`, `buscar`, `eliminar` | Vector de `B` buckets con listas simplemente enlazadas. Calcular el Hash cuesta O(`L`) para una clave de `L` bytes. Buscar en una cadena de `k` nodos hace hasta `k` comparaciones de hasta `L` bytes cada una. Espacio O(`B + N`) más los bytes de las claves. | Asocia canciones con páginas y páginas residentes con frames en instancias separadas. |
+| Lista simplemente enlazada | Operaciones privadas de `TablaHash` | Cada nodo mantiene su clave, su valor y el enlace siguiente. Insertar al frente y desenlazar un nodo localizado cuestan O(1). Recorrer cuesta O(`k`). Cada tabla libera sus nodos y la copia preserva el orden. | Resuelve colisiones de claves en un mismo bucket. |
+| Lista doblemente enlazada | `ListaLRU::registrarFrame`, `actualizarUso`, `eliminarFrame`, `menosReciente`, `masReciente`, `orden` | Cada nodo dinámico contiene un índice y dos enlaces. Encontrar el nodo cuesta O(`F`) y moverlo o quitarlo tras localizarlo cuesta O(1). Consultar cualquiera de los extremos cuesta O(1). Espacio O(`F`). Las copias poseen nodos independientes. | Mantiene los frames ocupados en orden de uso. Cada acceso exitoso deja el frame en MRU. |
+| Secuencia de bytes | `Pagina::agregarCancion` y `leerCanciones` | `vector<byte>` contiguo de `P` bytes. Acceso por posición O(1). Insertar recorre las longitudes anteriores y serializa el registro nuevo. Leer deserializa todos los registros y cuesta O(`U`), con `U` bytes ocupados. | Representa una página en disco y en un frame. |
+| Secuencia de frames | `BufferPool::obtenerPagina`, `liberarPagina`, `estaResidente` y `estadoFrames` | `vector<Frame>` preasignado de `F` frames. Acceso por índice O(1). Localizar un frame libre o una víctima cuesta O(`F`) en el peor caso. Los bytes de las páginas ocupan O(`F × P`). | Limita la cantidad de páginas en memoria y guarda pines y estado dirty. |
+| Archivo paginado | `Almacenamiento::crear`, `abrir`, `leerPagina`, `escribirPagina` | Cabecera `SDB1` de 8 bytes seguida de páginas de tamaño fijo. Calcular el offset cuesta O(1), leer o escribir mueve O(`P`) bytes y el archivo de `M` páginas mide `8 + M × P`. | Persiste los registros entre ejecuciones. |
 
-## Responsabilidad de la siguiente fase
+`F` es la capacidad del buffer, `P` el tamaño de página y `N` el número de claves. La tasa de colisiones depende de la distribución y del cociente `N/B`. Con 101 buckets fijos para canciones, una tabla grande puede tener cadenas largas.
 
-Definir primero el formato binario y la lectura incremental permitirá conectar las estructuras con datos reales. Las búsquedas por artista, álbum, año y género necesitarán decidir qué índices o recorridos utilizar y cómo limitar la memoria ocupada por sus resultados. AVL y Heap se incorporarán solo cuando se diseñen esos índices y los rankings. La interfaz de consola corresponde a la versión 2.
+## Del CSV al archivo
+
+`LectorCSV::leerSiguiente()` lee y valida los 16 campos. `Pagina::agregarCancion()` coloca un prefijo de 4 bytes antes de cada registro. Las cadenas usan longitud y bytes UTF-8. Los opcionales usan un byte de presencia, seguido por su valor si existe. La página empieza con un contador de 4 bytes y finaliza con relleno. El offset de la página `id` es `8 + id × tamanoPagina`.
+
+`GestorMusical::importarCSV()` conserva la primera aparición de cada ID y escribe una página completa cuando el siguiente registro ya no cabe. Si el registro excede el espacio de una página vacía, la importación falla. Al reabrir, el gestor reconstruye el índice leyendo directamente el binario y reinicia el Buffer Pool con sus dos estructuras vacías.
+
+## Consulta por ID y reemplazo
+
+1. `GestorMusical::buscarPorId()` usa el índice `track_id → pageId`. El polinomio procesa los bytes en orden con `h = h × 31 + byte`, en aritmética módulo 2⁶⁴. El bucket del índice de canciones es `h % 101` y la cadena se recorre comparando claves completas.
+2. `BufferPool::obtenerPagina()` consulta `pageId → frameId` usando el ID decimal como clave. Un HIT fija la página y mueve su frame al extremo MRU.
+3. En un MISS, el buffer elige primero un frame libre. Si todos están ocupados, recorre desde LRU hacia MRU y toma el primero con `pinCount == 0` y `dirtyBit == false`.
+4. Tras leer una página válida, el buffer registra su asociación, retira la anterior si hubo reemplazo y actualiza contadores, frame y lista. Si falta una víctima o falla la lectura, conserva el estado previo.
+5. `GestorMusical::leerCancionesConBuffer()` deserializa los registros, libera el pin y entrega las copias para comparar sus `track_id`. También libera el pin si la deserialización lanza una excepción.
+
+La secuencia `0, 1, 0, 2` con dos frames, liberando cada acceso, produce un HIT, tres MISS y un reemplazo. El tercer acceso deja la página 0 como MRU y el cuarto expulsa la página 1. La herramienta muestra los pasos con el dataset local. [Pruebas y trazabilidad](../tests/README.md)

@@ -25,6 +25,7 @@ public:
     bool abrirAlmacenamiento();
     EstadisticasBuffer estadisticasBuffer() const;
     vector<Frame> estadoFramesBuffer() const;
+    vector<size_t> ordenLRUBuffer() const;
 
     void importarCSV();
     optional<Cancion> buscarPorId(const string& trackId);

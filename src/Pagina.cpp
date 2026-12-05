@@ -88,7 +88,7 @@ vector<byte> serializar(const Cancion& cancion) {
     if (cancion.tempo) {
         // double no se puede guardar como entero: copiamos sus 8 bytes tal cual.
         uint64_t bits = 0;
-        static_assert(sizeof(bits) == sizeof(*cancion.tempo));
+        static_assert(sizeof(bits) == sizeof(*cancion.tempo) && numeric_limits<double>::is_iec559);
         memcpy(&bits, &*cancion.tempo, sizeof(bits));
         escribirU64(bytes, bits);
     }
@@ -229,7 +229,7 @@ bool Pagina::agregarCancion(const Cancion& cancion) {
 
     // Saltamos cada longitud y registro existente para encontrar el primer byte libre.
     for (uint32_t i = 0; i < cantidad; ++i) {
-        if (fin + 4 > datos.size()) throw runtime_error("Página truncada.");
+        if (datos.size() - fin < 4) throw runtime_error("Página truncada.");
         const uint32_t longitud = leerU32(datos, fin);
         fin += 4;
         if (longitud > datos.size() - fin) throw runtime_error("Registro excede la página.");
@@ -238,8 +238,7 @@ bool Pagina::agregarCancion(const Cancion& cancion) {
 
     const vector<byte> registro = serializar(cancion);
     // Cada registro necesita 4 bytes para su longitud más su contenido.
-    if (registro.size() > numeric_limits<uint32_t>::max()
-        || fin + 4 + registro.size() > datos.size()) {
+    if (datos.size() - fin < 4 || registro.size() > datos.size() - fin - 4) {
         return false;
     }
 
@@ -260,7 +259,7 @@ vector<Cancion> Pagina::leerCanciones() const {
 
     for (uint32_t i = 0; i < cantidad; ++i) {
         // La longitud permite copiar exactamente un registro antes de decodificarlo.
-        if (posicion + 4 > datos.size()) throw runtime_error("Longitud de registro ausente.");
+        if (datos.size() - posicion < 4) throw runtime_error("Longitud de registro ausente.");
         const uint32_t longitud = leerU32(datos, posicion);
         posicion += 4;
         if (longitud > datos.size() - posicion) throw runtime_error("Registro truncado dentro de página.");

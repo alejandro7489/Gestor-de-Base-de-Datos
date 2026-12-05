@@ -1,5 +1,7 @@
 #include "BufferPool.h"
 
+#include <charconv>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -15,6 +17,19 @@ BufferPool::BufferPool(size_t capacidad, size_t tamanoPagina)
     for (size_t i = 0; i < capacidad; ++i) {
         frames_.emplace_back(tamanoPagina_);
     }
+}
+
+BufferPool& BufferPool::operator=(BufferPool otro) noexcept {
+    intercambiar(otro);
+    return *this;
+}
+
+void BufferPool::intercambiar(BufferPool& otro) noexcept {
+    frames_.swap(otro.frames_);
+    swap(tamanoPagina_, otro.tamanoPagina_);
+    tablaPaginas_.intercambiar(otro.tablaPaginas_);
+    listaLRU_.intercambiar(otro.listaLRU_);
+    swap(estadisticas_, otro.estadisticas_);
 }
 
 size_t BufferPool::capacidad() const {
@@ -43,18 +58,20 @@ vector<Frame> BufferPool::estadoFrames() const {
     return frames_;
 }
 
+vector<size_t> BufferPool::ordenLRU() const {
+    return listaLRU_.orden();
+}
+
 bool BufferPool::estaResidente(IdPagina id) const {
     return buscarFrame(id).has_value();
 }
 
 optional<size_t> BufferPool::buscarFrame(IdPagina id) const {
-    // Un frame libre no tiene pagina valida, por eso se mira ocupado primero.
-    for (size_t i = 0; i < frames_.size(); ++i) {
-        if (frames_[i].ocupado && frames_[i].pagina.id == id) {
-            return i;
-        }
-    }
-    return nullopt;
+    // La representación decimal cabe en el arreglo incluso para el ID máximo.
+    // Liberar un pin puede ser necesario después de un fallo de memoria.
+    char clave[numeric_limits<IdPagina>::digits10 + 1];
+    const auto conversion = to_chars(clave, clave + sizeof(clave), id);
+    return tablaPaginas_.buscarVista(string_view(clave, static_cast<size_t>(conversion.ptr - clave)));
 }
 
 optional<size_t> BufferPool::elegirFrameParaCargar() const {
@@ -64,10 +81,11 @@ optional<size_t> BufferPool::elegirFrameParaCargar() const {
             return i;
         }
     }
-    // 2) Sin LRU: el primer frame limpio y sin fijar, recorriendo por indice.
-    for (size_t i = 0; i < frames_.size(); ++i) {
-        if (frames_[i].pinCount == 0 && !frames_[i].dirtyBit) {
-            return i;
+    // 2) Recorrer desde el frame menos reciente hacia el más reciente.
+    for (const auto* nodo = listaLRU_.menosReciente_; nodo; nodo = nodo->siguiente) {
+        const Frame& frame = frames_[nodo->indiceFrame];
+        if (frame.pinCount == 0 && !frame.dirtyBit) {
+            return nodo->indiceFrame;
         }
     }
     // 3) Todos fijados (o sucios): no hay victima elegible.
@@ -78,6 +96,10 @@ const Pagina& BufferPool::obtenerPagina(IdPagina id, Almacenamiento& almacenamie
     // HIT: la pagina ya esta en RAM. No se toca el disco.
     if (const optional<size_t> residente = buscarFrame(id)) {
         Frame& frame = frames_[*residente];
+        if (frame.pinCount == numeric_limits<size_t>::max()) {
+            throw overflow_error("Demasiados pines para la pagina solicitada.");
+        }
+        listaLRU_.actualizarUso(*residente);
         ++frame.pinCount;
         ++estadisticas_.hits;
         return frame.pagina;
@@ -86,7 +108,7 @@ const Pagina& BufferPool::obtenerPagina(IdPagina id, Almacenamiento& almacenamie
     // MISS: primero comprobar que existe donde guardar la pagina.
     const optional<size_t> destino = elegirFrameParaCargar();
     if (!destino) {
-        throw runtime_error("No hay frames disponibles: todas las paginas estan fijadas.");
+        throw runtime_error("No hay frames libres ni paginas limpias sin pines.");
     }
 
     Pagina leida = almacenamiento.leerPagina(id);
@@ -99,8 +121,23 @@ const Pagina& BufferPool::obtenerPagina(IdPagina id, Almacenamiento& almacenamie
                             " no tiene el tamano de pagina del buffer.");
     }
 
-    // La lectura salio bien: recien ahora se modifica el frame y se cuenta.
     Frame& frame = frames_[*destino];
+    const bool reemplazo = frame.ocupado;
+    const string claveAnterior = reemplazo ? to_string(frame.pagina.id) : string{};
+    const string claveNueva = to_string(id);
+
+    // Completar las reservas antes de retirar la asociación anterior.
+    tablaPaginas_.insertar(claveNueva, *destino);
+    try {
+        listaLRU_.registrarFrame(*destino);
+    } catch (...) {
+        tablaPaginas_.eliminar(claveNueva);
+        throw;
+    }
+    if (reemplazo) {
+        tablaPaginas_.eliminar(claveAnterior);
+        ++estadisticas_.reemplazos;
+    }
     frame.pagina = move(leida);
     frame.ocupado = true;
     frame.pinCount = 1;

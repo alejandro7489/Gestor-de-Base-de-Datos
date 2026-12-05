@@ -12,10 +12,12 @@ TablaHash::TablaHash(size_t capacidad) : buckets_(capacidad, nullptr) {
 }
 
 TablaHash::TablaHash(const TablaHash& otra) : TablaHash(otra.capacidad()) {
-    // Cada tabla posee sus propios nodos, incluso cuando se copia.
+    // Anexar al final conserva el orden de recorrido de cada cadena.
     for (size_t i = 0; i < capacidad(); ++i) {
+        Nodo** enlace = &buckets_[i];
         for (const Nodo* nodo = otra.buckets_[i]; nodo != nullptr; nodo = nodo->siguiente) {
-            buckets_[i] = new Nodo{nodo->clave, nodo->posicion, buckets_[i]};
+            *enlace = new Nodo{nodo->clave, nodo->posicion, nullptr};
+            enlace = &(*enlace)->siguiente;
         }
     }
 }
@@ -24,9 +26,13 @@ TablaHash& TablaHash::operator=(const TablaHash& otra) {
     if (this != &otra) {
         TablaHash copia(otra);
         // Al salir, copia libera los nodos anteriores de esta tabla
-        buckets_.swap(copia.buckets_);
+        intercambiar(copia);
     }
     return *this;
+}
+
+void TablaHash::intercambiar(TablaHash& otra) noexcept {
+    buckets_.swap(otra.buckets_);
 }
 
 TablaHash::~TablaHash() {
@@ -43,7 +49,15 @@ size_t TablaHash::capacidad() const {
     return buckets_.size();
 }
 
-size_t TablaHash::indiceBucket(const string& clave) const {
+vector<pair<string, size_t>> TablaHash::contenidoBucket(size_t indice) const {
+    vector<pair<string, size_t>> contenido;
+    for (const Nodo* nodo = buckets_.at(indice); nodo; nodo = nodo->siguiente) {
+        contenido.emplace_back(nodo->clave, nodo->posicion);
+    }
+    return contenido;
+}
+
+size_t TablaHash::indiceBucket(string_view clave) const noexcept {
     // Se mezcla cada byte en orden. El desbordamiento sin signo es parte del cálculo.
     uint64_t hash = 0;
     for (unsigned char byte : clave) {
@@ -64,9 +78,13 @@ void TablaHash::insertar(const string& clave, size_t posicion) {
 }
 
 optional<size_t> TablaHash::buscar(const string& clave) const {
+    return buscarVista(clave);
+}
+
+optional<size_t> TablaHash::buscarVista(string_view clave) const noexcept {
     for (const Nodo* nodo = buckets_[indiceBucket(clave)];
          nodo != nullptr; nodo = nodo->siguiente) {
-        if (nodo->clave == clave) {
+        if (string_view(nodo->clave) == clave) {
             return nodo->posicion;
         }
     }

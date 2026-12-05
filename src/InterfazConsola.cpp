@@ -579,6 +579,7 @@ void InterfazConsola::pantallaBufferPool() const {
     }
 
     const auto frames = gestor_->estadoFramesBuffer();
+    const auto ordenLRU = gestor_->ordenLRUBuffer();
     const auto stats = gestor_->estadisticasBuffer();
     const size_t accesos = stats.hits + stats.misses;
     vector<TarjetaFrame> tarjetas;
@@ -592,6 +593,7 @@ void InterfazConsola::pantallaBufferPool() const {
             ++ocupados;
             tarjeta[1] = VERDE + "Página " + to_string(frame.pagina.id) + RESET;
             tarjeta[2] = "Pines: " + to_string(frame.pinCount);
+            tarjeta[2] += frame.dirtyBit ? " · Dirty: sí" : " · Dirty: no";
             try {
                 tracks[i] = frame.pagina.leerCanciones();
                 tarjeta[1] += " · " + to_string(tracks[i]->size()) + " tracks";
@@ -607,15 +609,24 @@ void InterfazConsola::pantallaBufferPool() const {
 
     while (true) {
         mostrarEncabezado("Monitor del Buffer Pool");
-        cout << "  Frames ocupados: " << ocupados << " / " << frames.size()
+        cout << "  Frames ocupados: " << ocupados << " · Libres: " << frames.size() - ocupados
              << " · Página: " << tamanoPaginaActiva_.value_or(tamanoPagina_) << " bytes\n";
         cout << "  HIT: " << stats.hits << " · MISS: " << stats.misses
              << " · Lecturas de página: " << stats.lecturasDisco << '\n';
+        cout << "  Reemplazos: " << stats.reemplazos << '\n'
+             << "  LRU → MRU:";
+        if (ordenLRU.empty()) cout << " vacío";
+        for (size_t i : ordenLRU) {
+            cout << " F" << i << "(P" << frames[i].pagina.id << ")";
+        }
+        cout << '\n';
         if (accesos > 0) {
             const double tasa = 100.0 * stats.hits / accesos;
             char tasaTexto[16];
             snprintf(tasaTexto, sizeof(tasaTexto), "%.1f", tasa);
             cout << "  Tasa de aciertos: " << barra(tasa, 20) << " " << tasaTexto << " %\n";
+        } else {
+            cout << "  Tasa de aciertos: sin accesos\n";
         }
         cout << '\n';
         imprimirTarjetasFrames(tarjetas);
