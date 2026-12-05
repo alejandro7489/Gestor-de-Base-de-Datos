@@ -13,7 +13,10 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
+#include <filesystem>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -36,6 +39,15 @@ const string ROJO     = "\033[31m";
 const string RUTA_CSV = "../datasets/spotify_sample_1000.csv";
 const string RUTA_BINARIO = "data/canciones-demo.bin";
 constexpr size_t CANTIDAD_FRAMES = 2;
+
+string rutaBinarioParaTamano(size_t tamanoPagina) {
+    if (tamanoPagina == TAMANO_PAGINA_PREDETERMINADO) return RUTA_BINARIO;
+
+    const filesystem::path rutaPredeterminada(RUTA_BINARIO);
+    const string nombre = rutaPredeterminada.stem().string() + "-"
+                        + to_string(tamanoPagina) + rutaPredeterminada.extension().string();
+    return (rutaPredeterminada.parent_path() / nombre).string();
+}
 
 const int ANCHO_PANTALLA = 62;
 
@@ -231,7 +243,10 @@ void InterfazConsola::mostrarEstado() const {
         lineas.push_back("Importa el CSV desde Operaciones [4].");
     }
     lineas.push_back("Buffer: " + to_string(CANTIDAD_FRAMES) + " frames · Página: "
-                     + to_string(TAMANO_PAGINA_PREDETERMINADO) + " bytes");
+                     + to_string(tamanoPaginaActiva_.value_or(tamanoPagina_)) + " bytes");
+    if (tamanoPaginaActiva_ && *tamanoPaginaActiva_ != tamanoPagina_) {
+        lineas.push_back("Próximo tamaño: " + to_string(tamanoPagina_) + " bytes");
+    }
     imprimirCaja(lineas, 46);
 }
 
@@ -415,7 +430,9 @@ void InterfazConsola::pantallaOperaciones() {
              << "  " << VERDE << "[2]" << RESET << "  Actualizar canción\n"
              << "  " << VERDE << "[3]" << RESET << "  Eliminar canción\n"
              << "  " << VERDE << "[4]" << RESET << "  Importar CSV\n"
-             << "  " << VERDE << "[5]" << RESET << "  Reabrir binario y enfriar el buffer\n\n"
+             << "  " << VERDE << "[5]" << RESET << "  Reabrir binario y enfriar el buffer\n"
+             << "  " << VERDE << "[6]" << RESET << "  Configurar tamaño de página ("
+             << tamanoPagina_ << " bytes)\n\n"
              << "  " << VERDE << "[0]" << RESET << "  Volver\n\n";
 
         const string opcion = leerOpcion("ops");
@@ -430,8 +447,12 @@ void InterfazConsola::pantallaOperaciones() {
                 if (reabrirBase()) {
                     cout << "\n  Binario reabierto. Índice Hash reconstruido y buffer frío.\n";
                 } else {
-                    cout << "\n  Importa el CSV primero para crear el binario.\n";
+                    cout << "\n  No existe un binario para páginas de " << tamanoPagina_
+                         << " bytes en " << rutaBinarioParaTamano(tamanoPagina_)
+                         << ". Importa el CSV primero.\n";
                 }
+            } else if (opcion == "6") {
+                configurarTamanoPagina();
             } else {
                 mostrarOpcionInvalida();
                 continue;
@@ -443,21 +464,50 @@ void InterfazConsola::pantallaOperaciones() {
     }
 }
 
-bool InterfazConsola::reabrirBase() {
-    if (gestor_) {
-        if (!gestor_->abrirAlmacenamiento()) return false;
-    } else {
-        gestor_.emplace("", RUTA_BINARIO, CANTIDAD_FRAMES);
-        try {
-            if (!gestor_->abrirAlmacenamiento()) {
-                gestor_.reset();
-                return false;
-            }
-            leerResumenBase();
-        } catch (...) {
-            gestor_.reset();
-            throw;
+void InterfazConsola::configurarTamanoPagina() {
+    cout << "\n  Tamaño seleccionado: " << tamanoPagina_ << " bytes.\n"
+         << "  Se aplicará al importar o reabrir la base. Cada tamaño usa su propio archivo.\n"
+         << "  El tamaño de una base ya creada no cambia. Presiona Enter para cancelar.\n";
+    const string entrada = recortar(leerLinea("  Nuevo tamaño de página en bytes: "));
+    if (!cin || entrada.empty()) return;
+
+    try {
+        size_t caracteresLeidos = 0;
+        const unsigned long long valor = stoull(entrada, &caracteresLeidos, 10);
+        if (caracteresLeidos != entrada.size()
+            || valor == 0
+            || valor > numeric_limits<uint32_t>::max()) {
+            throw invalid_argument("tamaño fuera de rango");
         }
+        tamanoPagina_ = static_cast<size_t>(valor);
+        cout << "\n  Tamaño configurado: " << tamanoPagina_ << " bytes.\n"
+             << "  Archivo asociado: " << rutaBinarioParaTamano(tamanoPagina_) << '\n';
+        if (tamanoPaginaActiva_ && *tamanoPaginaActiva_ != tamanoPagina_) {
+            cout << "  La base abierta sigue usando páginas de " << *tamanoPaginaActiva_
+                 << " bytes hasta que la reabras o cambies de base.\n";
+        }
+    } catch (const exception&) {
+        cout << "\n  Tamaño inválido. Ingresa un entero entre 1 y "
+             << numeric_limits<uint32_t>::max() << ".\n";
+    }
+}
+
+bool InterfazConsola::reabrirBase() {
+    gestor_.reset();
+    tamanoPaginaActiva_.reset();
+    gestor_.emplace("", rutaBinarioParaTamano(tamanoPagina_),
+                    CANTIDAD_FRAMES, tamanoPagina_);
+    try {
+        if (!gestor_->abrirAlmacenamiento()) {
+            gestor_.reset();
+            return false;
+        }
+        leerResumenBase();
+        tamanoPaginaActiva_ = tamanoPagina_;
+    } catch (...) {
+        gestor_.reset();
+        tamanoPaginaActiva_.reset();
+        throw;
     }
     consultasPorId_ = 0;
     consultasPorTexto_ = 0;
@@ -466,13 +516,21 @@ bool InterfazConsola::reabrirBase() {
 }
 
 void InterfazConsola::importarBase() {
-    if (gestor_) {
+    const string rutaBinario = rutaBinarioParaTamano(tamanoPagina_);
+    if (gestor_ && tamanoPaginaActiva_ && *tamanoPaginaActiva_ == tamanoPagina_) {
         cout << "\n  El binario ya está abierto. Usa [5] para reabrirlo con el buffer frío.\n";
         return;
     }
+    if (filesystem::exists(rutaBinario)) {
+        cout << "\n  Ya existe un binario para páginas de " << tamanoPagina_
+             << " bytes en " << rutaBinario << ". Usa [5] para reabrirlo.\n";
+        return;
+    }
+    gestor_.reset();
+    tamanoPaginaActiva_.reset();
 
     cout << "\n  CSV predeterminado: " << RUTA_CSV << '\n'
-         << "  Destino binario:    " << RUTA_BINARIO << '\n';
+         << "  Destino binario:    " << rutaBinario << '\n';
     string ruta = recortar(leerLinea("  Ruta CSV (Enter para usar la predeterminada): "));
     if (!cin) return;
     if (ruta.size() >= 2 && ruta.front() == '"' && ruta.back() == '"') {
@@ -480,12 +538,14 @@ void InterfazConsola::importarBase() {
     }
     if (ruta.empty()) ruta = RUTA_CSV;
 
-    gestor_.emplace(ruta, RUTA_BINARIO, CANTIDAD_FRAMES);
+    gestor_.emplace(ruta, rutaBinario, CANTIDAD_FRAMES, tamanoPagina_);
     try {
         gestor_->importarCSV();
         leerResumenBase();
+        tamanoPaginaActiva_ = tamanoPagina_;
     } catch (...) {
         gestor_.reset();
+        tamanoPaginaActiva_.reset();
         throw;
     }
     cout << "\n  Importación lista. Canciones: " << canciones_ << " · Páginas: " << paginas_ << '\n';
@@ -493,7 +553,7 @@ void InterfazConsola::importarBase() {
 
 void InterfazConsola::leerResumenBase() {
     // Este recorrido cuenta registros y obtiene un ID de prueba sin tocar el Buffer Pool.
-    Almacenamiento disco(RUTA_BINARIO);
+    Almacenamiento disco(rutaBinarioParaTamano(tamanoPagina_), tamanoPagina_);
     if (!disco.abrir()) {
         throw runtime_error("No se pudo leer el resumen del binario.");
     }
@@ -550,7 +610,7 @@ void InterfazConsola::pantallaBufferPool() const {
     while (true) {
         mostrarEncabezado("Monitor del Buffer Pool");
         cout << "  Frames ocupados: " << ocupados << " · Libres: " << frames.size() - ocupados
-             << " · Página: " << TAMANO_PAGINA_PREDETERMINADO << " bytes\n";
+             << " · Página: " << tamanoPaginaActiva_.value_or(tamanoPagina_) << " bytes\n";
         cout << "  HIT: " << stats.hits << " · MISS: " << stats.misses
              << " · Lecturas de página: " << stats.lecturasDisco << '\n';
         cout << "  Reemplazos: " << stats.reemplazos << '\n'
