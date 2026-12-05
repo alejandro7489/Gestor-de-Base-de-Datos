@@ -16,6 +16,7 @@ add_library(spotify_motor STATIC
     src/Almacenamiento.cpp
     src/Pagina.cpp
     src/TablaHash.cpp
+    src/BPlusTree.cpp
     src/ListaLRU.cpp
     src/BufferPool.cpp
     src/GestorMusical.cpp

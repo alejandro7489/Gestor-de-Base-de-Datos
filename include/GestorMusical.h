@@ -6,6 +6,7 @@
 #include "Cancion.h"
 #include "LectorCSV.h"
 #include "TablaHash.h"
+#include "BPlusTree.h"
 
 #include <optional>
 #include <string>
@@ -48,7 +49,7 @@ private:
 
     LectorCSV lectorCSV_;
     Almacenamiento almacenamiento_;
-    TablaHash indiceCanciones_;
+    BPlusTree indiceCanciones_;
     BufferPool bufferPool_;
 };
 
