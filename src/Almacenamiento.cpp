@@ -1,5 +1,7 @@
 #include "Almacenamiento.h"
 
+#include <array>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -8,20 +10,27 @@
 using namespace std;
 namespace {
 constexpr uint64_t TAMANO_CABECERA = 8;
-void escribirU32(ostream& salida, uint32_t valor) {
-    for (unsigned i=0;i<4;++i) salida.put(static_cast<char>((valor>>(i*8))&0xFF));
-}
 uint32_t leerU32(istream& entrada) {
     uint32_t valor=0;
     for(unsigned i=0;i<4;++i){ int c=entrada.get(); if(c==char_traits<char>::eof()) throw runtime_error("Cabecera binaria incompleta."); valor|=uint32_t(static_cast<unsigned char>(c))<<(i*8); }
     return valor;
 }
+
+streamoff offsetPagina(IdPagina id, size_t tamanoPagina) {
+    const auto maximo = static_cast<uintmax_t>(numeric_limits<streamoff>::max());
+    if (id > (maximo - TAMANO_CABECERA) / tamanoPagina) {
+        throw overflow_error("Offset de página fuera de rango.");
+    }
+    return static_cast<streamoff>(TAMANO_CABECERA + static_cast<uintmax_t>(id) * tamanoPagina);
+}
 }
 
 Almacenamiento::Almacenamiento(const string& ruta, size_t tamanoPagina)
     : ruta_(ruta), tamanoPagina_(tamanoPagina) {
-    if (tamanoPagina_ == 0 || tamanoPagina_ > numeric_limits<uint32_t>::max())
-        throw invalid_argument("El tamano de pagina debe caber en uint32 y ser mayor que cero.");
+    if (tamanoPagina_ < 4 || tamanoPagina_ > numeric_limits<uint32_t>::max() ||
+        tamanoPagina_ > static_cast<uintmax_t>(numeric_limits<streamsize>::max())) {
+        throw invalid_argument("El tamaño de página debe admitir la cabecera y caber en uint32 y streamsize.");
+    }
 }
 
 bool Almacenamiento::abrir() {
@@ -52,17 +61,37 @@ bool Almacenamiento::crear() {
     if (estaAbierto()) throw logic_error("Cierre el almacenamiento antes de crear un archivo.");
     filesystem::path ruta(ruta_);
     if (ruta.has_parent_path()) filesystem::create_directories(ruta.parent_path());
-    // El modo app crea el archivo sin truncar uno existente.
-    if (filesystem::exists(ruta_)) return false;
-    ofstream salida(ruta_, ios::out | ios::binary | ios::app);
+    // La creación exclusiva impide que dos importaciones comiencen sobre la misma ruta.
+    FILE* salida = nullptr;
+#ifdef _MSC_VER
+    if (_wfopen_s(&salida, ruta.c_str(), L"wbx") != 0) return false;
+#elif defined(_WIN32)
+    salida = _wfopen(ruta.c_str(), L"wbx");
     if (!salida) return false;
-    if (filesystem::file_size(ruta_) != 0) return false;
-    salida.write("SDB1", 4);
-    escribirU32(salida, static_cast<uint32_t>(tamanoPagina_));
-    salida.flush();
-    if (!salida) throw runtime_error("No se pudo escribir la cabecera del almacenamiento.");
-    salida.close();
-    return abrir();
+#else
+    salida = fopen(ruta.c_str(), "wbx");
+    if (!salida) return false;
+#endif
+    array<unsigned char, TAMANO_CABECERA> cabecera{'S', 'D', 'B', '1'};
+    for (unsigned i = 0; i < 4; ++i) {
+        cabecera[4 + i] = static_cast<unsigned char>((tamanoPagina_ >> (i * 8)) & 0xFF);
+    }
+    const size_t escritos = fwrite(cabecera.data(), 1, cabecera.size(), salida);
+    const int cerrado = fclose(salida);
+    try {
+        if (escritos != cabecera.size() || cerrado != 0) {
+            throw runtime_error("No se pudo escribir la cabecera del almacenamiento.");
+        }
+        if (!abrir()) throw runtime_error("No se pudo abrir el archivo recién creado.");
+    } catch (...) {
+        error_code error;
+        filesystem::remove(ruta, error);
+        if (error) {
+            throw runtime_error("No se pudo retirar el archivo nuevo incompleto: " + error.message());
+        }
+        throw;
+    }
+    return true;
 }
 
 void Almacenamiento::cerrar() { if(estaAbierto()) archivo_.close(); }
@@ -84,11 +113,10 @@ size_t Almacenamiento::cantidadPaginas() const {
 Pagina Almacenamiento::leerPagina(IdPagina id) {
     if(!estaAbierto()) throw logic_error("Debe abrir el almacenamiento antes de leer páginas.");
     if(id>=cantidadPaginas()) throw out_of_range("El ID de página no existe en el archivo.");
-    if(id>(numeric_limits<uint64_t>::max()-TAMANO_CABECERA)/tamanoPagina_) throw overflow_error("Offset de página fuera de rango.");
     // Cada página sigue a la anterior: cabecera + ID * tamaño de página.
-    const uint64_t offset=TAMANO_CABECERA+static_cast<uint64_t>(id)*tamanoPagina_;
+    const streamoff offset = offsetPagina(id, tamanoPagina_);
     Pagina pagina(id,tamanoPagina_);
-    archivo_.clear(); archivo_.seekg(static_cast<streamoff>(offset),ios::beg);
+    archivo_.clear(); archivo_.seekg(offset,ios::beg);
     if(!archivo_.read(reinterpret_cast<char*>(pagina.datos.data()),static_cast<streamsize>(pagina.datos.size()))) throw runtime_error("No se pudo leer la página completa del archivo.");
     return pagina;
 }
@@ -98,9 +126,12 @@ void Almacenamiento::escribirPagina(const Pagina& pagina) {
     if(pagina.datos.size()!=tamanoPagina_) throw invalid_argument("El tamaño de la página no coincide con el archivo.");
     const size_t cantidad=cantidadPaginas();
     if(pagina.id>cantidad) throw out_of_range("No se permite dejar huecos entre páginas.");
-    if(pagina.id>(numeric_limits<uint64_t>::max()-TAMANO_CABECERA)/tamanoPagina_) throw overflow_error("Offset de página fuera de rango.");
-    const uint64_t offset=TAMANO_CABECERA+static_cast<uint64_t>(pagina.id)*tamanoPagina_;
-    archivo_.clear(); archivo_.seekp(static_cast<streamoff>(offset),ios::beg);
+    const streamoff offset = offsetPagina(pagina.id, tamanoPagina_);
+    if (static_cast<uintmax_t>(tamanoPagina_) >
+        static_cast<uintmax_t>(numeric_limits<streamoff>::max() - offset)) {
+        throw overflow_error("El final de la página está fuera de rango.");
+    }
+    archivo_.clear(); archivo_.seekp(offset,ios::beg);
     if(!archivo_.write(reinterpret_cast<const char*>(pagina.datos.data()),static_cast<streamsize>(pagina.datos.size()))) throw runtime_error("No se pudo escribir la página completa.");
     archivo_.flush();
     if(!archivo_) throw runtime_error("Error al finalizar la escritura de la página.");

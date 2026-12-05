@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 using namespace std;
@@ -37,6 +38,37 @@ void probarCSV(const filesystem::path& dir){
         }
         comprobar(error,"Debe señalar el campo numérico inválido.");
     }
+
+    {
+        ofstream f(malo, ios::binary);
+        f << encabezado()
+          << "a,b,c,d,9007199254740993.0,,,id,,,,,,,,\n"
+          << "a,b,c,d,18446744073709551615,,,id,,,,,,,,\n"
+          << "a,b,c,d,18446744073709551616,,,id,,,,,,,,\n";
+    }
+    LectorCSV limites(malo.string());
+    comprobar(limites.abrir(), "No abrió el CSV con los límites de enteros.");
+    const auto exacto = limites.leerSiguiente();
+    const auto maximo = limites.leerSiguiente();
+    comprobar(exacto && exacto->duration_ms == 9007199254740993ULL && maximo &&
+              maximo->duration_ms == numeric_limits<uint64_t>::max(), "Se perdió precisión en uint64.");
+    bool fueraDeRango = false;
+    try { (void)limites.leerSiguiente(); }
+    catch (const runtime_error& e) {
+        fueraDeRango = string(e.what()).find("registro CSV 4") != string::npos;
+    }
+    comprobar(fueraDeRango, "Debe rechazar el valor superior al máximo de uint64.");
+    limites.cerrar();
+
+    for (const string nombre : {"\"a\"b", "\xC0\xAF"}) {
+        { ofstream f(malo, ios::binary); f << encabezado() << nombre << ",b,c,d,,,,id,,,,,,,,\n"; }
+        LectorCSV invalido(malo.string());
+        comprobar(invalido.abrir(), "No abrió el CSV con texto inválido.");
+        bool rechazo = false;
+        try { (void)invalido.leerSiguiente(); }
+        catch (const runtime_error&) { rechazo = true; }
+        comprobar(rechazo, "Debe rechazar comillas mal ubicadas y UTF-8 inválido.");
+    }
 }
 void probarPaginaYArchivo(const filesystem::path& dir){
     Cancion c; c.name="Tema"; c.track_artists="Artista"; c.album_name="Álbum"; c.album_release_date="2024"; c.duration_ms=123; c.genres="pop"; c.es_explicita=false; c.track_id="id-1"; c.track_track_number=1; c.album_total_tracks=10; c.streams=999; c.artist_followers=45; c.artist_popularity=80; c.track_album_album="Álbum"; c.popularity=90; c.tempo=123.5;
@@ -48,10 +80,35 @@ void probarPaginaYArchivo(const filesystem::path& dir){
     comprobar(db.crear(),"No creó binario.");
     db.escribirPagina(pagina);
     comprobar(db.cantidadPaginas()==1,"Cantidad de páginas incorrecta.");
+    bool lecturaInvalida = false;
+    try { (void)db.leerPagina(1); }
+    catch (const out_of_range&) { lecturaInvalida = true; }
+    bool escrituraInvalida = false;
+    try { db.escribirPagina(Pagina(2, 512)); }
+    catch (const out_of_range&) { escrituraInvalida = true; }
+    comprobar(lecturaInvalida && escrituraInvalida && db.cantidadPaginas() == 1,
+              "Una operación fuera de rango alteró el archivo.");
     db.cerrar();
     comprobar(!db.crear() && !db.estaAbierto(),"crear no debe sobrescribir un archivo existente.");
     Almacenamiento reabierto(ruta.string(),512); comprobar(reabierto.abrir(),"No reabrió binario."); const auto recuperada=reabierto.leerPagina(0).leerCanciones(); comprobar(recuperada.size()==1 && recuperada[0].track_id=="id-1","Falló lectura del binario."); reabierto.cerrar();
     Almacenamiento incompatible(ruta.string(),256); bool error=false; try{(void)incompatible.abrir();}catch(const runtime_error&){error=true;} comprobar(error,"Debe rechazar tamaño incompatible.");
+    {
+        ifstream bytes(ruta, ios::binary);
+        string cabecera(8, '\0');
+        comprobar(static_cast<bool>(bytes.read(cabecera.data(), 8)) &&
+                  cabecera == string("SDB1\x00\x02\x00\x00", 8), "Cambió el formato SDB1.");
+    }
+    filesystem::resize_file(ruta, 8 + 511);
+    bool truncado = false;
+    try { (void)reabierto.abrir(); }
+    catch (const runtime_error&) { truncado = true; }
+    comprobar(truncado && !reabierto.estaAbierto(), "Debe rechazar un archivo con una página parcial.");
+
+    { ofstream archivo(ruta, ios::binary | ios::trunc); archivo << "SDB"; }
+    bool firmaInvalida = false;
+    try { (void)reabierto.abrir(); }
+    catch (const runtime_error&) { firmaInvalida = true; }
+    comprobar(firmaInvalida, "Debe rechazar una cabecera sin firma completa.");
 }
 }
 int main(){try{Temporales t; probarCSV(t.dir); probarPaginaYArchivo(t.dir); cout<<"Pasaron las pruebas de Storage.\n"; return 0;}catch(const exception& e){cerr<<"Falló Storage: "<<e.what()<<'\n'; return 1;}}

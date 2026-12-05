@@ -50,9 +50,10 @@ bool GestorMusical::abrirAlmacenamiento() {
         }
     }
 
-    bufferPool_ = BufferPool(bufferPool_.capacidad(), reabierto.tamanoPagina());
-    indiceCanciones_ = indice;
+    BufferPool bufferNuevo(bufferPool_.capacidad(), reabierto.tamanoPagina());
     almacenamiento_ = move(reabierto);
+    indiceCanciones_.intercambiar(indice);
+    bufferPool_.intercambiar(bufferNuevo);
     return true;
 }
 
@@ -62,6 +63,10 @@ EstadisticasBuffer GestorMusical::estadisticasBuffer() const {
 
 vector<Frame> GestorMusical::estadoFramesBuffer() const {
     return bufferPool_.estadoFrames();
+}
+
+vector<size_t> GestorMusical::ordenLRUBuffer() const {
+    return bufferPool_.ordenLRU();
 }
 
 void GestorMusical::importarCSV() {
@@ -100,9 +105,10 @@ void GestorMusical::importarCSV() {
             destino.escribirPagina(pagina);
         }
 
-        bufferPool_ = BufferPool(bufferPool_.capacidad(), destino.tamanoPagina());
-        indiceCanciones_ = indice;
+        BufferPool bufferNuevo(bufferPool_.capacidad(), destino.tamanoPagina());
         almacenamiento_ = move(destino);
+        indiceCanciones_.intercambiar(indice);
+        bufferPool_.intercambiar(bufferNuevo);
     } catch (...) {
         // crear() tuvo éxito, así que este archivo pertenece a esta importación.
         destino.cerrar();

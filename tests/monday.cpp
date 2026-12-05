@@ -63,6 +63,25 @@ void comprobarEstadisticas(EstadisticasBuffer stats, size_t hits, size_t misses,
               + ", lecturas=" + to_string(stats.lecturasDisco) + ").");
 }
 
+void probarListaLRU() {
+    ListaLRU lista;
+    comprobar(!lista.menosReciente() && !lista.masReciente(), "LRU debe comenzar vacía.");
+    lista.registrarFrame(3);
+    lista.registrarFrame(4);
+    lista.registrarFrame(5);
+    lista.registrarFrame(3);
+    comprobar(lista.orden() == vector<size_t>{4, 5, 3} && lista.menosReciente() == 4 &&
+              lista.masReciente() == 3, "El registro repetido debe mover el nodo existente.");
+    ListaLRU copia = lista;
+    comprobar(copia.eliminarFrame(5) && copia.eliminarFrame(4) && copia.eliminarFrame(3) &&
+              !copia.eliminarFrame(3) && copia.orden().empty(), "Falló la eliminación en LRU.");
+    comprobar(lista.orden() == vector<size_t>{4, 5, 3}, "La copia debe poseer otros nodos.");
+    copia = lista;
+    ListaLRU movida = move(copia);
+    comprobar(movida.orden() == lista.orden() && copia.orden().empty(), "Falló el movimiento.");
+    cout << "Lista LRU: extremos, enlaces, duplicados, eliminación, copia y movimiento verificados.\n";
+}
+
 void probarBuffer(Almacenamiento& disco) {
     const size_t tamanoPagina = disco.tamanoPagina();
     comprobar(disco.cantidadPaginas() >= 3, "La prueba de buffer necesita tres páginas.");
@@ -74,14 +93,33 @@ void probarBuffer(Almacenamiento& disco) {
         secuencia.liberarPagina(id);
     }
     comprobarEstadisticas(secuencia.estadisticas(), 1, 4, 4, "secuencia 0,0,1,2,0");
-    comprobar(secuencia.estaResidente(0) && secuencia.estaResidente(1)
-              && !secuencia.estaResidente(2), "La víctima no fue el primer frame elegible.");
+    comprobar(secuencia.estaResidente(0) && !secuencia.estaResidente(1)
+              && secuencia.estaResidente(2), "La secuencia anterior dejó residentes incorrectos.");
+
+    BufferPool lru(2, tamanoPagina);
+    for (IdPagina id : {0, 1, 0}) {
+        comprobar(lru.obtenerPagina(id, disco).id == id, "El índice de residentes devolvió otra página.");
+        lru.liberarPagina(id);
+    }
+    comprobar(lru.ordenLRU() == vector<size_t>{1, 0}, "El hit debe mover el frame 0 a MRU.");
+    comprobar(lru.obtenerPagina(2, disco).id == 2, "No se obtuvo la página entrante.");
+    lru.liberarPagina(2);
+    comprobar(lru.estaResidente(0) && !lru.estaResidente(1) && lru.estaResidente(2) &&
+              lru.ordenLRU() == vector<size_t>{0, 1} && lru.estadisticas().reemplazos == 1,
+              "LRU debe expulsar la página 1 y actualizar su índice.");
+    comprobarEstadisticas(lru.estadisticas(), 1, 3, 3, "secuencia 0,1,0,2");
+    const BufferPool copia = lru;
+    lru = BufferPool(2, tamanoPagina);
+    comprobar(!lru.estaResidente(0) && !lru.estaResidente(2) && lru.ordenLRU().empty() &&
+              lru.framesOcupados() == 0 && lru.estadisticas().reemplazos == 0 &&
+              copia.estaResidente(0) && copia.estaResidente(2), "Falló el reinicio o la copia.");
 
     BufferPool fijadas(2, tamanoPagina);
     const auto& cero = fijadas.obtenerPagina(0, disco);
     comprobar(&fijadas.obtenerPagina(0, disco) == &cero, "El hit no reutilizó el frame.");
     const auto& uno = fijadas.obtenerPagina(1, disco);
     fijadas.liberarPagina(0); // La página 0 todavía tiene un pin.
+    const auto antesFijadas = fijadas.ordenLRU();
     bool sinFrame = false;
     try {
         (void)fijadas.obtenerPagina(2, disco);
@@ -89,7 +127,8 @@ void probarBuffer(Almacenamiento& disco) {
         sinFrame = true;
     }
     comprobar(sinFrame && cero.id == 0 && uno.id == 1 && cero.datos == paginaCero.datos
-              && !fijadas.estaResidente(2), "Se reemplazó una página con pin activo.");
+              && !fijadas.estaResidente(2) && fijadas.ordenLRU() == antesFijadas &&
+              fijadas.estadisticas().reemplazos == 0, "El fallo con pines alteró el buffer.");
     comprobarEstadisticas(fijadas.estadisticas(), 1, 2, 2, "solicitud con dos frames fijados");
     fijadas.liberarPagina(1);
     comprobar(fijadas.obtenerPagina(2, disco).id == 2 && cero.id == 0
@@ -102,16 +141,18 @@ void probarBuffer(Almacenamiento& disco) {
     const auto& residente = fijadas.obtenerPagina(0, disco);
     comprobar(residente.datos == paginaCero.datos, "El hit no conservó los bytes del binario.");
     fijadas.liberarPagina(0);
+    const auto antesDelFallo = fijadas.ordenLRU();
     bool falloLectura = false;
     try {
         (void)fijadas.obtenerPagina(1, disco);
     } catch (const logic_error&) {
         falloLectura = true;
     }
-    comprobar(falloLectura && fijadas.estaResidente(0) && fijadas.estaResidente(2),
+    comprobar(falloLectura && fijadas.estaResidente(0) && fijadas.estaResidente(2) &&
+              fijadas.ordenLRU() == antesDelFallo && fijadas.estadisticas().reemplazos == 1,
               "Un fallo de lectura alteró las páginas residentes.");
     comprobarEstadisticas(fijadas.estadisticas(), 2, 3, 3, "hit y fallo con archivo cerrado");
-    cout << "Buffer (0,0,1,2,0): 1 HIT, 4 MISS, 4 lecturas completas de página.\n"
+    cout << "Buffer (0,1,0,2): 1 HIT, 3 MISS, 3 lecturas, 1 reemplazo (página 1).\n"
          << "Pins: dos solicitudes a la misma página requieren dos liberaciones. "
             "HIT con archivo cerrado verificado.\n";
 }
@@ -306,6 +347,7 @@ int main(int argc, char* argv[]) {
     }
 
     try {
+        probarListaLRU();
         probarIntegracion(argv[1]);
         return 0;
     } catch (const exception& error) {

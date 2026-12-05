@@ -1,5 +1,9 @@
 # Plan de desarrollo colaborativo y contexto para IA
 
+> Este plan documenta la primera exposición. La entrega final aplica el flujo y
+> las estructuras descritos en [los contratos vigentes](contratos.md) y en
+> [la arquitectura actual](arquitectura.md).
+
 > [!IMPORTANT]
 > **DOCUMENTO PRINCIPAL PARA EL EQUIPO Y CUALQUIER ASISTENTE DE IA.** Leer completo antes de programar o pedir cambios. Es la guía de reparto y alcance; los detalles binarios y de API están en [contratos.md](contratos.md). El trabajo debe partir del **scaffold existente**, nunca de un proyecto nuevo.
 

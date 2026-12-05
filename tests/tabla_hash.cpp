@@ -81,6 +81,9 @@ void probarCopias() {
     original.insertar("b", 2);
 
     TablaHash copia(original);
+    comprobar(original.contenidoBucket(0) == vector<pair<string, size_t>>{{"b", 2}, {"a", 1}} &&
+              copia.contenidoBucket(0) == original.contenidoBucket(0),
+              "La copia debe mantener el orden de la cadena.");
     comprobar(copia.buscar("a") == 1 && copia.buscar("b") == 2,
               "La copia debe conservar ambas claves.");
     copia.insertar("a", 3);
@@ -91,6 +94,8 @@ void probarCopias() {
     TablaHash asignada(5);
     asignada.insertar("anterior", 9);
     asignada = original;
+    comprobar(asignada.contenidoBucket(0) == original.contenidoBucket(0),
+              "La asignación debe mantener el orden de la cadena.");
     comprobar(asignada.capacidad() == 1 && !asignada.buscar("anterior"),
               "La asignación debe sustituir los buckets anteriores.");
     original.eliminar("a");

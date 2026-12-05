@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace std;
@@ -21,15 +23,20 @@ public:
     void insertar(const string& clave, size_t posicion);
     optional<size_t> buscar(const string& clave) const;
     bool eliminar(const string& clave);
+    vector<pair<string, size_t>> contenidoBucket(size_t indice) const;
+    void intercambiar(TablaHash& otra) noexcept;
 
 private:
+    friend class BufferPool;
+
     struct Nodo {
         string clave;
         size_t posicion;
         Nodo* siguiente;
     };
 
-    size_t indiceBucket(const string& clave) const;
+    size_t indiceBucket(string_view clave) const noexcept;
+    optional<size_t> buscarVista(string_view clave) const noexcept;
     vector<Nodo*> buckets_;
 };
 
