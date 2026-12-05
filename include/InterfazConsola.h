@@ -3,6 +3,7 @@
 
 #include "GestorMusical.h"
 
+#include <cstddef>
 #include <optional>
 #include <string>
 
@@ -35,11 +36,14 @@ private:
     void pantallaBufferPool() const;
     void pantallaEstadisticas() const;
 
+    void configurarTamanoPagina();
     bool reabrirBase();
     void importarBase();
     void leerResumenBase();
 
     std::optional<GestorMusical> gestor_;
+    std::size_t tamanoPagina_ = TAMANO_PAGINA_PREDETERMINADO;
+    std::optional<std::size_t> tamanoPaginaActiva_;
     std::size_t canciones_ = 0;
     std::size_t paginas_ = 0;
     std::optional<std::string> primerId_;
