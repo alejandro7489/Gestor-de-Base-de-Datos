@@ -39,10 +39,9 @@ bool GestorMusical::abrirAlmacenamiento() {
         return false;
     }
 
-    TablaHash indice(indiceCanciones_.capacidad());
+    BPlusTree indice(indiceCanciones_.orden());
     const size_t paginas = reabierto.cantidadPaginas();
     for (IdPagina id = 0; id < paginas; ++id) {
-        // Leer directamente para que la primera consulta encuentre el buffer vacío.
         for (const Cancion& cancion : reabierto.leerPagina(id).leerCanciones()) {
             if (!indice.buscar(cancion.track_id)) {
                 indice.insertar(cancion.track_id, id);
@@ -81,7 +80,7 @@ void GestorMusical::importarCSV() {
     }
 
     try {
-        TablaHash indice(indiceCanciones_.capacidad());
+        BPlusTree indice(indiceCanciones_.orden());
         Pagina pagina(0, destino.tamanoPagina());
         bool paginaConCanciones = false;
         while (const auto cancion = lector.leerSiguiente()) {
@@ -123,17 +122,24 @@ void GestorMusical::importarCSV() {
 }
 
 optional<Cancion> GestorMusical::buscarPorId(const string& trackId) {
-    const auto id = indiceCanciones_.buscar(trackId);
-    if (!id) {
-        return nullopt;
-    }
+    const auto idPagina = indiceCanciones_.buscar(trackId);
+    if (!idPagina) return nullopt;
 
-    for (Cancion& cancion : leerCancionesConBuffer(*id)) {
-        if (cancion.track_id == trackId) {
-            return move(cancion);
+    const Pagina& pagina = bufferPool_.obtenerPagina(*idPagina, almacenamiento_);  // HIT o MISS
+    optional<Cancion> encontrada;
+    try {
+        for (Cancion& c : pagina.leerCanciones()) {
+            if (c.track_id == trackId) {
+                encontrada = move(c);
+                break;
+            }
         }
+    } catch (...) {
+        bufferPool_.liberarPagina(*idPagina);
+        throw;
     }
-    throw runtime_error("El indice apunta a una pagina sin el track_id " + trackId);
+    bufferPool_.liberarPagina(*idPagina);
+    return encontrada;
 }
 
 vector<Cancion> GestorMusical::leerCancionesConBuffer(IdPagina id) {
